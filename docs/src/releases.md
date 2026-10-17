@@ -27,6 +27,9 @@ Apache Paimon Rust follows [Semantic Versioning](https://semver.org/). All relea
 
 ### 0.5.0 (In Development)
 
+DataFusion integration targets 55.x with Arrow/Parquet 59.x.
+The minimum supported Rust version is 1.95.
+
 See [GitHub Issues](https://github.com/apache/paimon-rust/issues) for the current roadmap.
 
 ## Past Releases

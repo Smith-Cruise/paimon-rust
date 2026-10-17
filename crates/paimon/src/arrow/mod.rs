@@ -119,13 +119,14 @@ pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType>
             )
         }
         PaimonDataType::Multiset(m) => {
+            // Arrow requires non-nullable Map keys, including MULTISET elements.
             let element_type = paimon_type_to_arrow(m.element_type())?;
             ArrowDataType::Map(
                 Arc::new(ArrowField::new(
                     "entries",
                     ArrowDataType::Struct(
                         vec![
-                            ArrowField::new("key", element_type, m.element_type().is_nullable()),
+                            ArrowField::new("key", element_type, false),
                             ArrowField::new("value", ArrowDataType::Int32, false),
                         ]
                         .into(),
@@ -435,7 +436,7 @@ pub(crate) fn paimon_type_to_arrow_for_read(dt: &PaimonDataType) -> crate::Resul
                         ArrowField::new(
                             "key",
                             paimon_type_to_arrow_for_read(multiset.element_type())?,
-                            multiset.element_type().is_nullable(),
+                            false,
                         ),
                         ArrowField::new("value", ArrowDataType::Int32, false),
                     ]
@@ -485,6 +486,18 @@ mod tests {
     ) {
         let paimon = arrow_to_paimon_type(arrow, nullable).unwrap();
         assert_eq!(&paimon, expected_paimon, "arrow_to_paimon_type mismatch");
+    }
+
+    #[test]
+    fn test_multiset_arrow_schema_builds_valid_arrays() {
+        let multiset = PaimonDataType::Multiset(crate::spec::MultisetType::new(
+            PaimonDataType::Int(IntType::new()),
+        ));
+        for convert in [paimon_type_to_arrow, paimon_type_to_arrow_for_read] {
+            let data_type = convert(&multiset).unwrap();
+            let array = arrow_array::new_empty_array(&data_type);
+            array.to_data().validate_full().unwrap();
+        }
     }
 
     #[test]

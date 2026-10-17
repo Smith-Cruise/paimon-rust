@@ -4927,10 +4927,10 @@ mod tests {
             assert_eq!(column.physical_type(), parquet::basic::Type::INT64);
             assert_eq!(
                 column.logical_type_ref(),
-                Some(&parquet::basic::LogicalType::Timestamp {
-                    is_adjusted_to_u_t_c: adjusted_to_utc,
-                    unit: parquet::basic::TimeUnit::MILLIS,
-                })
+                Some(&parquet::basic::LogicalType::timestamp(
+                    adjusted_to_utc,
+                    parquet::basic::TimeUnit::MILLIS,
+                ))
             );
             let ParquetStatistics::Int64(stats) =
                 metadata.row_group(0).column(index).statistics().unwrap()

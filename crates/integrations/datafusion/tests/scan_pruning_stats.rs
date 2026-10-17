@@ -352,12 +352,11 @@ async fn test_physical_plan_displays_scan_stats_summary() {
 }
 
 /// Equality-based negative pruning must fail open for FLOAT and DOUBLE. Two
-/// files here are exactly the shapes the writer produces for the two ways the
-/// rule breaks: `[1.0, NaN]` reports `min == max == 1.0` over two rows because
+/// files here cover NaN and signed-zero bounds: `[1.0, NaN]` reports
+/// `min == max == 1.0` over two rows because
 /// NaN goes into neither min/max nor the null count, and a file holding only
-/// `-0.0` reports `min = -0.0, max = 0.0`, which `Datum` sees as equal to `0.0`
-/// while the row-level filter does not. Pruning either file drops a row the
-/// filter would have returned.
+/// `-0.0` reports `min = -0.0, max = 0.0`. DataFusion 55 normalizes signed zeros
+/// for SQL comparisons, so both zeros compare equal at the row level too.
 #[tokio::test]
 async fn test_not_equal_keeps_float_files_with_nan_or_signed_zero() {
     let (_tmp, catalog) = common::create_test_env();
@@ -385,9 +384,26 @@ async fn test_not_equal_keeps_float_files_with_nan_or_signed_zero() {
     .await;
     common::exec(
         &sql_context,
-        "INSERT INTO paimon.test_db.stats_float VALUES (3, CAST(-0.0 AS DOUBLE))",
+        // Parse a string to preserve the sign: SQL decimal -0.0 may normalize
+        // to positive zero before DataFusion casts it to DOUBLE.
+        "INSERT INTO paimon.test_db.stats_float VALUES (3, CAST('-0.0' AS DOUBLE))",
     )
     .await;
+
+    let batches = sql_context
+        .sql("SELECT d FROM paimon.test_db.stats_float WHERE id = 3")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let negative_zero = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::Float64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(negative_zero.to_bits(), (-0.0_f64).to_bits());
 
     for (sql, expected) in [
         // The NaN row satisfies `<> 1.0`; pruning the file used to drop it.
@@ -395,11 +411,11 @@ async fn test_not_equal_keeps_float_files_with_nan_or_signed_zero() {
             "SELECT id FROM paimon.test_db.stats_float WHERE d <> 1.0 ORDER BY id",
             vec![2, 3],
         ),
-        // `-0.0` is not `0.0` to the filter, so row 3 survives; rows 1 and 2 are
-        // kept as well because `1.0 <> 0.0` and NaN is not `0.0` either.
+        // DataFusion 55 treats -0.0 and +0.0 as equal in SQL comparisons.
+        // The negative zero row is excluded while 1.0 and NaN survive.
         (
             "SELECT id FROM paimon.test_db.stats_float WHERE d <> 0.0 ORDER BY id",
-            vec![1, 2, 3],
+            vec![1, 2],
         ),
         (
             "SELECT id FROM paimon.test_db.stats_float WHERE d NOT IN (1.0, 2.0) ORDER BY id",

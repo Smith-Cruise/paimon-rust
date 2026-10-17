@@ -28,10 +28,9 @@ use arrow_schema::{DataType as ArrowDataType, Field, SchemaRef};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use vortex::array::arrow::{ArrowSessionExt, FromArrowArray};
-use vortex::array::dtype::arrow::FromArrowType;
 use vortex::array::dtype::DType;
 use vortex::array::{ArrayRef, VortexSessionExecute};
+use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::ByteBuffer;
 use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 use vortex::io::runtime::current::CurrentThreadRuntime;
@@ -185,7 +184,14 @@ fn read_vortex_batches(
     // Apply column projection.
     {
         use vortex::array::expr::{root, select};
-        scan_builder = scan_builder.with_projection(select(projected_names, root()));
+        scan_builder = scan_builder.with_projection(
+            select(projected_names, root())
+                .bind(vortex_file.dtype())
+                .map_err(|e| Error::DataInvalid {
+                    message: format!("Failed to bind Vortex projection: {e}"),
+                    source: None,
+                })?,
+        );
     }
 
     // Vortex 0.68 filtered scans can block indefinitely on some runtimes.
@@ -445,7 +451,13 @@ pub(crate) struct VortexFormatWriter {
 impl VortexFormatWriter {
     pub(crate) async fn new(output: &OutputFile, schema: SchemaRef) -> crate::Result<Self> {
         validate_vortex_schema(&schema)?;
-        let dtype = DType::from_arrow(schema);
+        let dtype = VortexSession::default()
+            .arrow()
+            .from_arrow_schema(&schema)
+            .map_err(|e| Error::DataInvalid {
+                message: format!("Failed to convert Arrow schema to Vortex: {e}"),
+                source: None,
+            })?;
         let bytes_written = Arc::new(AtomicU64::new(0));
 
         Ok(Self {
@@ -458,10 +470,9 @@ impl VortexFormatWriter {
     }
 }
 
-/// `DType::from_arrow` ends in `unimplemented!` for a type it has no arm for, so screen
-/// the schema first. `Map` is the only such type Paimon builds — it is what
-/// `paimon_type_to_arrow` emits for both `MAP` and `MULTISET` — and it can sit at any
-/// depth, so the walk descends the same containers `DType::from_arrow` does.
+/// Preserve the writer's supported schema types when converting to Vortex.
+/// `MAP` and `MULTISET` produce Arrow maps, which remain unsupported here,
+/// including when nested inside another container.
 fn validate_vortex_schema(schema: &SchemaRef) -> crate::Result<()> {
     for field in schema.fields() {
         if contains_unconvertible_type(field.data_type()) {
@@ -498,8 +509,10 @@ fn contains_unconvertible_type(data_type: &ArrowDataType) -> bool {
 impl FormatFileWriter for VortexFormatWriter {
     async fn write(&mut self, batch: &RecordBatch) -> crate::Result<()> {
         let staged_bytes = batch.get_array_memory_size();
-        let vortex_arr =
-            ArrayRef::from_arrow(batch.clone(), false).map_err(|e| Error::DataInvalid {
+        let vortex_arr = VortexSession::default()
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .map_err(|e| Error::DataInvalid {
                 message: format!("Failed to convert RecordBatch to Vortex: {e}"),
                 source: None,
             })?;

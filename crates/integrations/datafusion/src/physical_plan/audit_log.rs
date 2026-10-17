@@ -19,9 +19,12 @@
 
 use std::sync::Arc;
 
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{stats::Precision, Statistics};
 use datafusion::error::Result as DFResult;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, ExecutionPlan, PlanProperties};
 use paimon::table::AuditLogRead;
 
@@ -40,6 +43,13 @@ impl PaimonAuditLogScan {
 }
 
 impl ExecutionPlan for PaimonAuditLogScan {
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
+
     fn name(&self) -> &str {
         "PaimonAuditLogScan"
     }
@@ -69,8 +79,12 @@ impl ExecutionPlan for PaimonAuditLogScan {
         })
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DFResult<Arc<Statistics>> {
-        let mut statistics = self.inner.partition_statistics(partition)?;
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DFResult<Arc<Statistics>> {
+        let mut statistics = self.inner.statistics_from_inputs(&[], args)?;
         Arc::make_mut(&mut statistics).num_rows = Precision::Absent;
         Ok(statistics)
     }
@@ -202,7 +216,9 @@ mod tests {
         ));
         assert!(result.updated_node.is_none());
         assert_eq!(
-            scan.partition_statistics(None).unwrap().num_rows,
+            scan.statistics_from_inputs(&[], &StatisticsArgs::new())
+                .unwrap()
+                .num_rows,
             Precision::Absent
         );
     }

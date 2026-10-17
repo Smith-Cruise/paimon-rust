@@ -24,6 +24,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::parquet::can_expr_be_pushed_down_with_schemas;
@@ -42,11 +43,13 @@ use datafusion::physical_expr::{PhysicalExpr, PhysicalExprSimplifier, ScalarFunc
 use datafusion::physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
 };
+use datafusion::physical_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, ExecutionPlan, Partitioning, PlanProperties};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
@@ -1097,6 +1100,18 @@ impl PaimonTableScan {
 }
 
 impl ExecutionPlan for PaimonTableScan {
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        apply_expression_roots(
+            self.runtime_filters
+                .iter()
+                .chain(self.decoder_filters.iter()),
+            f,
+        )
+    }
+
     fn name(&self) -> &str {
         "PaimonTableScan"
     }
@@ -1192,12 +1207,16 @@ impl ExecutionPlan for PaimonTableScan {
         self.execute_with(partition, context, |read, splits| read.to_arrow(splits))
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DFResult<Arc<Statistics>> {
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DFResult<Arc<Statistics>> {
         // Statistics include hidden rows and unmasked values.
         if self.has_query_auth_rules() {
             return Ok(Arc::new(Statistics::new_unknown(&self.schema())));
         }
-        let partitions: &[Arc<[DataSplit]>] = match partition {
+        let partitions: &[Arc<[DataSplit]>] = match args.partition() {
             Some(idx) => std::slice::from_ref(&self.planned_partitions[idx]),
             None => &self.planned_partitions,
         };
@@ -1309,6 +1328,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
     use datafusion::common::DFSchema;
     use datafusion::config::ConfigOptions;
+    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{
         lit, BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr,
@@ -1490,7 +1510,9 @@ mod tests {
             true,
         );
 
-        let statistics = scan.partition_statistics(None).unwrap();
+        let statistics = scan
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .unwrap();
         let id = &statistics.column_statistics[0];
 
         assert_eq!(
@@ -1528,7 +1550,9 @@ mod tests {
             true,
         );
 
-        let statistics = scan.partition_statistics(None).unwrap();
+        let statistics = scan
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .unwrap();
 
         assert_eq!(statistics.num_rows, Precision::Exact(4));
         assert_eq!(statistics.total_byte_size, Precision::Absent);
@@ -1572,7 +1596,10 @@ mod tests {
                 true,
             );
             assert_eq!(
-                scan.partition_statistics(None).unwrap().column_statistics[0].null_count,
+                scan.statistics_from_inputs(&[], &StatisticsArgs::new())
+                    .unwrap()
+                    .column_statistics[0]
+                    .null_count,
                 Precision::Absent
             );
         }
@@ -1628,7 +1655,10 @@ mod tests {
             true,
         );
 
-        let value_stats = &scan.partition_statistics(None).unwrap().column_statistics[0];
+        let value_stats = &scan
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .unwrap()
+            .column_statistics[0];
         assert_eq!(value_stats.min_value, Precision::Absent);
         assert_eq!(value_stats.max_value, Precision::Absent);
         assert_eq!(value_stats.null_count, Precision::Absent);
@@ -1667,7 +1697,9 @@ mod tests {
         let updated = result
             .updated_node
             .expect("the scan must retain physical filters so dynamic join filters remain active");
-        let statistics = updated.partition_statistics(None).unwrap();
+        let statistics = updated
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(statistics.num_rows, Precision::Inexact(0));
         assert_eq!(
             statistics.column_statistics[0].null_count,
@@ -2095,7 +2127,13 @@ mod tests {
             datafusion::logical_expr::col("name"),
             datafusion::logical_expr::lit("ab"),
         );
-        let physical = create_physical_expr(&logical, &df_schema, &ExecutionProps::new()).unwrap();
+        let physical = create_physical_expr(
+            &logical,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .unwrap();
 
         assert!(paimon_predicate_covers_filter(
             Some(&pushed),
